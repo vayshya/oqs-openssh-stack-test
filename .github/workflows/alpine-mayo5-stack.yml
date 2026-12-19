@@ -32,8 +32,8 @@ jobs:
                 python3 zlib-dev
 
               mkdir -p -m 0755 /var/empty
-              addgroup -S sshd
-              adduser -S -D -H -h /var/empty -s /bin/false -G sshd sshd
+              grep -q '^sshd:' /etc/group || addgroup -S sshd
+              grep -q '^sshd:' /etc/passwd || adduser -S -D -H -h /var/empty -s /bin/false -G sshd sshd
 
               ./oqs-scripts/clone_liboqs.sh
               git -C oqs-scripts/tmp/liboqs checkout 1208bb3cd8303f6da76630adb0d6533828f49a5a
