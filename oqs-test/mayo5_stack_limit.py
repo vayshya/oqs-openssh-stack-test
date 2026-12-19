@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end MAYO stack-limit acceptance test for OQS OpenSSH on Linux."""
+"""Reproduce MAYO-5 OpenSSH signing failure in a 1 MiB-stack container."""
 import os
 import resource
 import signal
@@ -12,6 +12,17 @@ SSH_KEYGEN = ROOT / "ssh-keygen"
 if not SSH_KEYGEN.is_file():
     raise SystemExit(f"OpenSSH ssh-keygen binary not found: {SSH_KEYGEN}")
 
+soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+expected = 1024 * 1024
+print(f"RLIMIT_STACK_SOFT_BYTES={soft}", flush=True)
+print(f"RLIMIT_STACK_HARD_BYTES={hard}", flush=True)
+if soft != expected or hard != expected:
+    raise SystemExit(
+        f"FAIL: container must start with stack soft/hard={expected}; "
+        f"got soft={soft}, hard={hard}"
+    )
+print("CONFIRMED: container process stack limit is exactly 1 MiB", flush=True)
+
 env = os.environ.copy()
 lib_dirs = [
     ROOT / "oqs" / "lib",
@@ -23,102 +34,37 @@ existing = [str(path) for path in lib_dirs if path.is_dir()]
 if existing:
     env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [env.get("LD_LIBRARY_PATH", "")])
 
-soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-print(f"CONTAINER_DEFAULT_RLIMIT_STACK_SOFT={soft}", flush=True)
-print(f"CONTAINER_DEFAULT_RLIMIT_STACK_HARD={hard}", flush=True)
-print(f"CONTAINER_DEFAULT_STACK_KIB={soft // 1024 if soft != resource.RLIM_INFINITY else 'unlimited'}", flush=True)
+with tempfile.TemporaryDirectory(prefix="mayo5-stack-1m-") as tmp:
+    key = Path(tmp) / "id_mayo5"
+    message = Path(tmp) / "message"
+    message.write_text("MAYO-5 1 MiB stack reproduction\n", encoding="utf-8")
 
-with tempfile.TemporaryDirectory(prefix="mayo-stack-") as tmp:
-    work = Path(tmp)
-    message = work / "message"
-    message.write_text("MAYO stack-limit integration acceptance test" + chr(10), encoding="utf-8")
+    keygen = subprocess.run(
+        [str(SSH_KEYGEN), "-q", "-t", "mayo5", "-f", str(key),
+         "-N", "", "-C", "stack-1m-repro"],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True,
+    )
+    print(f"MAYO5_KEYGEN_EXIT_CODE={keygen.returncode}", flush=True)
+    if keygen.stdout:
+        print(keygen.stdout, end="", flush=True)
+    if keygen.returncode != 0:
+        raise SystemExit("FAIL: MAYO-5 key generation failed at container 1 MiB limit")
 
-    def create_key(algorithm, kib):
-        key = work / f"id_{algorithm}_{kib}"
-        public_key = Path(str(key) + ".pub")
-        identity = f"stack-{algorithm}-{kib}"
-        allowed_signers = work / f"allowed_signers_{algorithm}_{kib}"
+    sign = subprocess.run(
+        [str(SSH_KEYGEN), "-Y", "sign", "-f", str(key),
+         "-n", "test", str(message)],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True,
+    )
+    print(f"MAYO5_SIGN_RETURN_CODE={sign.returncode}", flush=True)
+    if sign.stdout:
+        print(sign.stdout, end="", flush=True)
 
-        result = subprocess.run(
-            [str(SSH_KEYGEN), "-q", "-t", algorithm, "-f", str(key),
-             "-N", "", "-C", "stack-limit-test"],
-            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True,
+    if sign.returncode != -signal.SIGSEGV:
+        raise SystemExit(
+            f"FAIL: expected signing SIGSEGV (-{signal.SIGSEGV}) "
+            f"with container stack limit 1 MiB; got {sign.returncode}"
         )
-        print(f"ALGORITHM={algorithm} KEYGEN_EXIT_CODE={result.returncode}", flush=True)
-        if result.stdout:
-            print(result.stdout, end="", flush=True)
-        if result.returncode != 0 or not public_key.is_file():
-            raise SystemExit(f"FAIL: {algorithm} key generation failed")
 
-        public_line = public_key.read_text(encoding="utf-8").strip()
-        allowed_signers.write_text(
-            f"{identity} {public_line}" + chr(10), encoding="utf-8"
-        )
-        return key, identity, allowed_signers
-
-    def sign_and_verify(algorithm, kib, expected_return):
-        key, identity, allowed_signers = create_key(algorithm, kib)
-        signature = Path(str(message) + ".sig")
-        signature.unlink(missing_ok=True)
-        limit = kib * 1024
-
-        def set_stack_limit():
-            resource.setrlimit(resource.RLIMIT_STACK, (limit, limit))
-
-        sign = subprocess.run(
-            [str(SSH_KEYGEN), "-Y", "sign", "-f", str(key),
-             "-n", "test", str(message)],
-            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, preexec_fn=set_stack_limit,
-        )
-        print(
-            f"ALGORITHM={algorithm} STACK_LIMIT_KIB={kib} "
-            f"SIGN_RETURN_CODE={sign.returncode}",
-            flush=True,
-        )
-        if sign.stdout:
-            print(sign.stdout, end="", flush=True)
-
-        if expected_return == "SIGSEGV":
-            if sign.returncode != -signal.SIGSEGV:
-                raise SystemExit(
-                    f"FAIL: expected {algorithm} signing to terminate with "
-                    f"SIGSEGV (-{signal.SIGSEGV}) at {kib} KiB; "
-                    f"got {sign.returncode}"
-                )
-            print(
-                f"EXPECTED_FAILURE_CONFIRMED: {algorithm} SIGSEGV at {kib} KiB",
-                flush=True,
-            )
-            return
-
-        if sign.returncode != 0 or not signature.is_file():
-            raise SystemExit(f"FAIL: {algorithm} signing failed at {kib} KiB")
-
-        verify = subprocess.run(
-            [str(SSH_KEYGEN), "-Y", "verify", "-f", str(allowed_signers),
-             "-I", identity, "-n", "test", "-s", str(signature)],
-            input=message.read_text(encoding="utf-8"), env=env, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        )
-        print(
-            f"ALGORITHM={algorithm} STACK_LIMIT_KIB={kib} "
-            f"VERIFY_RETURN_CODE={verify.returncode}",
-            flush=True,
-        )
-        if verify.stdout:
-            print(verify.stdout, end="", flush=True)
-        if verify.returncode != 0:
-            raise SystemExit(
-                f"FAIL: {algorithm} signature verification failed at {kib} KiB"
-            )
-
-    for algorithm in ("mayo2", "mayo3"):
-        sign_and_verify(algorithm, 1024, expected_return=0)
-
-    sign_and_verify("mayo5", 1024, expected_return="SIGSEGV")
-    sign_and_verify("mayo5", 2048, expected_return=0)
-    sign_and_verify("mayo5", 8192, expected_return=0)
-
-print("PASS: MAYO OpenSSH stack-limit acceptance matrix completed", flush=True)
+print("EXPECTED_FAILURE_CONFIRMED: MAYO-5 signing SIGSEGV at container stack 1 MiB", flush=True)

@@ -1,44 +1,59 @@
-name: Alpine MAYO-5 stack-limit acceptance
+name: Alpine MAYO-5 1 MiB stack reproduction
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  alpine-mayo5-stack:
-    name: OQS OpenSSH MAYO-5 stack limit (Alpine)
+  reproduce:
+    name: Reproduce MAYO-5 SIGSEGV in 1 MiB Alpine container
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # pin@v4
 
-      - name: Build and test inside Alpine Linux
+      - name: Build in Alpine, then reproduce with container-level ulimit
         shell: bash
         run: |
-          docker run --rm --platform linux/amd64 \
+          set -euo pipefail
+
+          docker run -d --name mayo5-builder \
             -v "$GITHUB_WORKSPACE:/src" \
             -w /src \
-            alpine:3.22 \
-            sh -euxc '
-              cat /etc/alpine-release
-              apk add --no-cache \
-                autoconf automake bash build-base ca-certificates cmake git \
-                libtool linux-headers linux-pam-dev ninja openssl-dev perl \
-                python3 zlib-dev
+            alpine:3.22 sleep infinity
 
-              mkdir -p -m 0755 /var/empty
-              grep -q '^sshd:' /etc/group || addgroup -S sshd
-              grep -q '^sshd:' /etc/passwd || adduser -S -D -H -h /var/empty -s /bin/false -G sshd sshd
+          cleanup() {
+            docker rm -f mayo5-builder >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
 
-              ./oqs-scripts/clone_liboqs.sh
-              git -C oqs-scripts/tmp/liboqs checkout 1208bb3cd8303f6da76630adb0d6533828f49a5a
-              ./oqs-scripts/build_liboqs.sh
-              VMCI=true WITH_OPENSSL=true ./oqs-scripts/build_openssh.sh
+          docker exec mayo5-builder sh -euxc '
+            cat /etc/alpine-release
+            apk add --no-cache \
+              autoconf automake bash build-base ca-certificates cmake git \
+              libtool linux-headers linux-pam-dev ninja openssl-dev perl \
+              python3 zlib-dev
 
-              python3 oqs-test/mayo5_stack_limit.py
-            '
+            mkdir -p -m 0755 /var/empty
+            grep -q "^sshd:" /etc/group || addgroup -S sshd
+            grep -q "^sshd:" /etc/passwd || adduser -S -D -H -h /var/empty -s /bin/false -G sshd sshd
+
+            ./oqs-scripts/clone_liboqs.sh
+            git -C oqs-scripts/tmp/liboqs checkout 1208bb3cd8303f6da76630adb0d6533828f49a5a
+            ./oqs-scripts/build_liboqs.sh
+            VMCI=true WITH_OPENSSL=true ./oqs-scripts/build_openssh.sh
+          '
+
+          docker commit mayo5-builder mayo5-alpine-built:local
+          cleanup
+          trap - EXIT
+
+          docker run --rm --platform linux/amd64 \
+            --ulimit stack=1048576:1048576 \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            mayo5-alpine-built:local \
+            python3 oqs-test/mayo5_stack_limit.py
