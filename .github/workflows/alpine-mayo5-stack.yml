@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   reproduce:
-    name: Reproduce MAYO-5 SIGSEGV in 1 MiB Alpine container
+    name: EXPECTED FAILURE - MAYO-5 stack overflow at 1 MiB (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -57,3 +57,14 @@ jobs:
             -w /src \
             mayo5-alpine-built:local \
             python3 oqs-test/mayo5_stack_limit.py
+
+      - name: Report expected MAYO-5 failure
+        run: |
+          echo "::warning title=EXPECTED FAILURE::Known MAYO-5 bug reproduced: signing crashes with SIGSEGV (exit 139) on devices using the default ulimit of 1 MiB (Linux stack limit)."
+
+          {
+            echo "## ⚠️ Expected failure — known MAYO-5 bug"
+            echo ""
+            echo "MAYO-5 signing still crashes with SIGSEGV (exit 139) when the Linux stack limit is 1 MiB."
+            echo "The bug is reproduced, not fixed."
+          } >> "$GITHUB_STEP_SUMMARY"
